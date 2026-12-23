@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>Remote Support Viewer</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;min-height:100vh}
+    .wrap{max-width:560px;margin:0 auto;padding:16px}
+    .card{background:#1e293b;border-radius:16px;padding:16px;margin-bottom:14px;border:1px solid #334155}
+    h1{margin:0 0 6px;font-size:20px;color:#38bdf8}
+    p{margin:0 0 12px;font-size:13px;color:#94a3b8}
+    input{width:100%;padding:12px;border-radius:10px;border:1px solid #475569;background:#0f172a;color:#fff;font-size:16px;margin-bottom:10px}
+    button{width:100%;padding:12px;border:0;border-radius:10px;font-weight:700;font-size:14px;cursor:pointer;margin-bottom:8px}
+    .bp{background:#0284c7;color:#fff}.bred{background:#dc2626;color:#fff}.bgr{background:#334155;color:#fff}
+    video{width:100%;max-height:65vh;background:#000;border-radius:12px;border:1px solid #334155}
+    .status{font-size:13px;font-weight:600;color:#facc15;margin-bottom:10px;text-align:center}
+    .hid{display:none!important}
+    .chat-log{max-height:160px;overflow-y:auto;background:#0f172a;border-radius:10px;padding:10px;margin-bottom:10px;font-size:13px}
+    .chat-item{margin-bottom:6px;line-height:1.4}
+    .row{display:grid;grid-template-columns:1fr auto;gap:8px}
+    .row input{margin:0}.row button{margin:0;width:auto;padding:0 16px}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div id="joinCard" class="card">
+    <h1>&#128241; Remote Support Viewer</h1>
+    <p>Ask your friend/family member to open the Support App, tap <b>Start Screen Share</b>, and tell you the 6-digit code.</p>
+    <input id="codeInput" type="tel" maxlength="6" placeholder="Enter 6-digit Code (e.g. 482915)" />
+    <button class="bp" onclick="connectRoom()">Connect &amp; View Screen</button>
+    <div id="joinStatus" class="status"></div>
+  </div>
+
+  <div id="viewCard" class="card hid">
+    <div id="liveStatus" class="status">Connecting screen...</div>
+    <video id="remoteVideo" autoplay playsinline muted controls></video>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
+      <button class="bgr" onclick="unmuteVideo()">&#128266; Unmute / Play</button>
+      <button class="bred" onclick="stopViewing()">Disconnect</button>
+    </div>
+  </div>
+
+  <div id="chatCard" class="card hid">
+    <b style="display:block;margin-bottom:8px;font-size:14px">&#128172; Guidance Chat</b>
+    <div id="chatLog" class="chat-log"></div>
+    <div class="row">
+      <input id="chatInput" type="text" placeholder="Type instruction..." />
+      <button class="bp" onclick="sendChat()">Send</button>
+    </div>
+  </div>
+</div>
+
+<script>
+var ws = null, pc = null, pingTimer = null, iceServersCache = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+fetch('/api/ice-config').then(function(r){ return r.json(); }).then(function(d){
+  if (d && Array.isArray(d.iceServers)) iceServersCache = d.iceServers;
+}).catch(function(){});
+
+function connectRoom() {
+  var code = document.getElementById('codeInput').value.replace(/\D/g, '');
+  var st = document.getElementById('joinStatus');
+  if (code.length !== 6) { st.textContent = 'Enter a valid 6-digit code.'; return; }
+
+  st.textContent = 'Connecting to server...';
+  var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(proto + location.host);
+
+  ws.onopen = function() {
+    ws.send(JSON.stringify({ type: 'join-viewer', code: code }));
+    pingTimer = setInterval(function(){
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' }));
+    }, 25000);
+  };
+
+  ws.onmessage = function(ev) {
+    var msg = JSON.parse(ev.data);
+    if (msg.type === 'error') {
+      st.textContent = msg.message;
+      cleanupConn();
+    } else if (msg.type === 'joined') {
+      document.getElementById('joinCard').classList.add('hid');
+      document.getElementById('viewCard').classList.remove('hid');
+      document.getElementById('chatCard').classList.remove('hid');
+      document.getElementById('liveStatus').textContent = 'Connected to ' + msg.code + '. Waiting for screen stream...';
+    } else if (msg.type === 'offer') {
+      handleOffer(msg.sdp);
+    } else if (msg.type === 'ice' && pc && msg.candidate) {
+      pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(function(){});
+    } else if (msg.type === 'chat') {
+      addChat(msg.from, msg.text);
+    } else if (msg.type === 'session-ended') {
+      alert(msg.reason || 'Session ended');
+      stopViewing();
+    }
+  };
+
+  ws.onclose = function() {
+    if (!document.getElementById('viewCard').classList.contains('hid')) {
+      document.getElementById('liveStatus').textContent = 'Disconnected.';
+    }
+  };
+}
+
+function handleOffer(sdp) {
+  if (pc) pc.close();
+  pc = new RTCPeerConnection({ iceServers: iceServersCache });
+
+  pc.ontrack = function(ev) {
+    var vid = document.getElementById('remoteVideo');
+    if (ev.streams && ev.streams[0]) {
+      vid.srcObject = ev.streams[0];
+      vid.play().catch(function(){});
+      document.getElementById('liveStatus').textContent = 'Live Screen Connected!';
+    }
+  };
+
+  pc.onicecandidate = function(ev) {
+    if (ev.candidate && ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'ice', candidate: ev.candidate }));
+    }
+  };
+
+  pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: sdp }))
+    .then(function() { return pc.createAnswer(); })
+    .then(function(ans) { return pc.setLocalDescription(ans).then(function(){ return ans; }); })
+    .then(function(ans) {
+      ws.send(JSON.stringify({ type: 'answer', sdp: ans.sdp }));
+    }).catch(function(e) {
+      document.getElementById('liveStatus').textContent = 'Stream error: ' + e.message;
+    });
+}
+
+function unmuteVideo() {
+  var v = document.getElementById('remoteVideo');
+  v.muted = false; v.play().catch(function(){ v.muted = true; v.play(); });
+}
+
+function sendChat() {
+  var inp = document.getElementById('chatInput'), txt = inp.value.trim();
+  if (!txt || !ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'chat', text: txt }));
+  inp.value = '';
+}
+
+function addChat(from, text) {
+  var log = document.getElementById('chatLog');
+  var who = from === 'viewer' ? 'You (Helper)' : 'Friend';
+  log.innerHTML += '<div class="chat-item"><b>' + esc(who) + ':</b> ' + esc(text) + '</div>';
+  log.scrollTop = log.scrollHeight;
+}
+
+function stopViewing() {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'stop-session' }));
+  cleanupConn();
+  document.getElementById('viewCard').classList.add('hid');
+  document.getElementById('chatCard').classList.add('hid');
+  document.getElementById('joinCard').classList.remove('hid');
+  document.getElementById('joinStatus').textContent = '';
+  document.getElementById('chatLog').innerHTML = '';
+}
+
+function cleanupConn() {
+  if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+  if (pc) { pc.close(); pc = null; }
+  if (ws) { ws.close(); ws = null; }
+  document.getElementById('remoteVideo').srcObject = null;
+}
+</script>
+</body>
+</html>
